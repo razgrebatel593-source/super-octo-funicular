@@ -242,4 +242,3 @@ jobs:
           echo "Workflow will stay active for approximately 5h 50m."
 
           sleep 21000
-```
