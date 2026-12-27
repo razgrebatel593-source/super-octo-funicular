@@ -1,0 +1,245 @@
+```yaml
+name: XFCE4 + QEMU + Cloudflare Tunnel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Ubuntu 24.04 XFCE Desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -eux
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            xfce4 \
+            xfce4-terminal \
+            xfce4-goodies \
+            pulseaudio \
+            pulseaudio-utils \
+            pavucontrol \
+            novnc \
+            websockify \
+            x11vnc \
+            xvfb \
+            dbus-x11 \
+            virglrenderer \
+            libvirglrenderer-dev \
+            python3 \
+            python3-pip \
+            python3-venv \
+            meson \
+            ninja-build \
+            libsdl2-dev \
+            libgtk-3-dev \
+            xorgproto \
+            libslirp-dev \
+            libcapstone-dev \
+            libpixman-1-dev \
+            libfdt-dev \
+            libpulse-dev \
+            libepoxy-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libudev-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrender-dev \
+            libxrandr-dev \
+            libxfixes-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            device-tree-compiler \
+            git \
+            curl \
+            wget \
+            ca-certificates \
+            jq
+
+      - name: Install Cloudflare Tunnel
+        shell: bash
+        run: |
+          set -eux
+
+          sudo curl -fsSL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o /usr/local/bin/cloudflared
+
+          sudo chmod +x /usr/local/bin/cloudflared
+
+          cloudflared --version
+
+      - name: Clone QEMU v10.2.4
+        shell: bash
+        run: |
+          set -eux
+
+          git clone \
+            --depth 1 \
+            --branch v10.2.4 \
+            https://gitlab.com/qemu-project/qemu.git \
+            qemu
+
+          cd qemu
+
+          echo "QEMU source downloaded:"
+          git describe --tags --always
+          git log -1 --oneline
+
+      - name: Start XFCE4, PulseAudio and noVNC
+        shell: bash
+        run: |
+          set -eux
+
+          export DISPLAY=:0
+
+          # Start virtual X server
+          Xvfb :0 \
+            -screen 0 1280x800x24 \
+            -ac \
+            +extension GLX \
+            +render \
+            -noreset \
+            > /tmp/xvfb.log 2>&1 &
+
+          sleep 3
+
+          # Start PulseAudio
+          pulseaudio --kill || true
+
+          pulseaudio \
+            --start \
+            --daemonize=yes \
+            --exit-idle-time=-1
+
+          sleep 2
+
+          # Create a virtual audio output
+          pactl load-module module-null-sink \
+            sink_name=VirtualOutput \
+            sink_properties=device.description=VirtualOutput || true
+
+          pactl set-default-sink VirtualOutput || true
+
+          # Disable screen locking and power saving
+          xfconf-query -c xfce4-session \
+            -p /general/LockCommand \
+            -n -t string -s "" || true
+
+          xfconf-query -c xfce4-power-manager \
+            -p /xfce4-power-manager/dpms-enabled \
+            -n -t bool -s false || true
+
+          # Start XFCE session
+          dbus-run-session -- bash -c '
+            export DISPLAY=:0
+            startxfce4
+          ' > /tmp/xfce.log 2>&1 &
+
+          sleep 8
+
+          # Start VNC server without a password
+          x11vnc \
+            -display :0 \
+            -forever \
+            -shared \
+            -nopw \
+            -rfbport 5900 \
+            -listen 127.0.0.1 \
+            -noxdamage \
+            > /tmp/x11vnc.log 2>&1 &
+
+          sleep 3
+
+          # Start noVNC WebSocket proxy
+          websockify \
+            --web=/usr/share/novnc \
+            127.0.0.1:6080 \
+            127.0.0.1:5900 \
+            > /tmp/novnc.log 2>&1 &
+
+          sleep 3
+
+          # Check services
+          pgrep -a Xvfb
+          pgrep -a x11vnc
+          pgrep -a websockify
+
+          pactl info
+
+      - name: Start Cloudflare Quick Tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Create temporary public HTTPS tunnel
+          cloudflared tunnel \
+            --no-autoupdate \
+            --url http://127.0.0.1:6080 \
+            > /tmp/cloudflared.log 2>&1 &
+
+          echo $! > /tmp/cloudflared.pid
+
+          # Wait for public URL
+          URL=""
+
+          for i in $(seq 1 60); do
+            URL=$(grep -Eo \
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+              /tmp/cloudflared.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Cloudflare tunnel failed to start."
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          DESKTOP_URL="${URL}/vnc.html?autoconnect=true&resize=remote"
+
+          echo "## XFCE4 Remote Desktop" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Cloudflare HTTPS URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "$DESKTOP_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "QEMU source: qemu (v10.2.4)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Display: 1280x800" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "VNC: localhost:5900" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Authentication: disabled" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "======================================"
+          echo "XFCE4 DESKTOP:"
+          echo "$DESKTOP_URL"
+          echo "======================================"
+
+      - name: Keep desktop alive
+        shell: bash
+        run: |
+          echo "XFCE4 and Cloudflare Tunnel are running."
+          echo "Workflow will stay active for approximately 5h 50m."
+
+          sleep 21000
+```
